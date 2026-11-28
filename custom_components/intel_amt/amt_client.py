@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import ssl
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -204,33 +205,92 @@ class AmtClient:
             if legacy_tls and protocol != PROTOCOL_HTTP
             else None
         )
+        # AMT rejects both logins when two digest handshakes overlap, so the
+        # status poll and a power action must never be on the wire together.
+        self._lock = threading.Lock()
+        self._session: requests.Session | None = None
+        # Kept across requests so later requests can answer the last challenge
+        # up front instead of paying for a 401 round trip and a reconnect.
+        self._digest = HTTPDigestAuth(username, password)
 
     @property
     def uri(self) -> str:
         port = PORT_HTTP if self.protocol == PROTOCOL_HTTP else PORT_HTTPS
         return f"{self.protocol}://{self.host}:{port}/wsman"
 
-    def _auth(self) -> HTTPDigestAuth:
-        return HTTPDigestAuth(self.username, self.password)
-
-    def _send(
-        self, payload: str, headers: dict[str, str] | None = None
-    ) -> requests.Response:
-        with requests.Session() as session:
+    def _get_session(self) -> requests.Session:
+        if self._session is None:
+            session = requests.Session()
             if self._legacy_context is not None:
                 session.mount("https://", _LegacyTlsAdapter(self._legacy_context))
-            return session.post(
-                self.uri,
-                headers=headers,
-                auth=self._auth(),
-                data=payload,
-                timeout=self.timeout,
-                verify=self.verify_tls if self.protocol == "https" else True,
-            )
+            self._session = session
+        return self._session
 
-    def _post(self, payload: str) -> requests.Response:
+    def _drop_session(self) -> None:
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def close(self) -> None:
+        """Close pooled connections."""
+        with self._lock:
+            self._drop_session()
+
+    def _request(
+        self, payload: str, headers: dict[str, str] | None
+    ) -> requests.Response:
+        return self._get_session().post(
+            self.uri,
+            headers=headers,
+            auth=self._digest,
+            data=payload,
+            timeout=self.timeout,
+            verify=self.verify_tls if self.protocol == "https" else True,
+        )
+
+    def _send(
+        self,
+        payload: str,
+        headers: dict[str, str] | None = None,
+        *,
+        write: bool = False,
+    ) -> requests.Response:
+        """Send one request, serialized with every other request to this device.
+
+        A write (power, boot, alarm) always starts on a new connection, so it
+        never fails on a pooled connection the device has dropped, and is
+        never sent twice. Only an outright login rejection is retried: AMT did
+        not run the request then.
+        """
+        with self._lock:
+            if write:
+                self._drop_session()
+            reused_pool = self._session is not None
+            try:
+                resp = self._request(payload, headers)
+            except requests.ConnectionError as err:
+                # Only a pooled connection the device closed while idle is
+                # worth one more try. TLS failures and timeouts are real.
+                if (
+                    not reused_pool
+                    or isinstance(err, (requests.exceptions.SSLError, requests.Timeout))
+                ):
+                    raise
+                self._drop_session()
+                resp = self._request(payload, headers)
+            if resp.status_code == 401:
+                # Start over with a fresh challenge, e.g. after another client
+                # (MeshCommander, a second HA instance) logged in at the same time.
+                self._drop_session()
+                self._digest = HTTPDigestAuth(self.username, self.password)
+                resp = self._request(payload, headers)
+            return resp
+
+    def _post(self, payload: str, *, write: bool = False) -> requests.Response:
         resp = self._send(
-            payload, {"content-type": "application/soap+xml;charset=UTF-8"}
+            payload,
+            {"content-type": "application/soap+xml;charset=UTF-8"},
+            write=write,
         )
         resp.raise_for_status()
         return resp
@@ -738,7 +798,7 @@ class AmtClient:
             raise AmtError(f"Unknown power action: {action}")
 
         payload = self._power_request(self.uri, POWER_STATES[action])
-        resp = self._post(payload)
+        resp = self._post(payload, write=True)
         return_value = self._find_return_value(resp.content)
         if return_value is None:
             return
@@ -753,8 +813,10 @@ class AmtClient:
         """Configure one-time next boot device."""
         if boot_device not in BOOT_DEVICES:
             raise AmtError(f"Unknown boot device: {boot_device}")
-        self._post(self._change_boot_order_request(self.uri, boot_device))
-        self._post(self._enable_boot_config_request(self.uri))
+        self._post(
+            self._change_boot_order_request(self.uri, boot_device), write=True
+        )
+        self._post(self._enable_boot_config_request(self.uri), write=True)
 
     def pxe_boot(self) -> None:
         """Set next boot to PXE and reboot."""
@@ -795,7 +857,7 @@ class AmtClient:
             delete_on_completion,
             element_name,
         )
-        resp = self._post(payload)
+        resp = self._post(payload, write=True)
         return_value = self._find_return_value(resp.content)
         if return_value is not None and return_value != 0:
             reason = RETURN_VALUES.get(return_value, f"code {return_value}")
@@ -811,7 +873,7 @@ class AmtClient:
         """Delete a wake alarm by InstanceID."""
         if not instance_id:
             raise AmtError("instance_id must not be empty")
-        self._post(self._delete_alarm_request(self.uri, instance_id))
+        self._post(self._delete_alarm_request(self.uri, instance_id), write=True)
 
     def _enumerate(self, resource: str) -> list[ElementTree.Element]:
         """Enumerate a CIM class, following WS-Enumeration pagination."""

@@ -142,7 +142,9 @@ class IntelAmtConfigFlow(ConfigFlow, domain=DOMAIN):
             except Exception:
                 _LOGGER.exception("AMT connection test failed")
                 errors["base"] = "cannot_connect"
-            else:
+            finally:
+                await self.hass.async_add_executor_job(client.close)
+            if not errors:
                 name = user_input.get(CONF_NAME) or host
                 return self.async_create_entry(
                     title=name,
