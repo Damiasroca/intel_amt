@@ -28,3 +28,7 @@ New **Verify TLS certificate** option for devices that use HTTPS. It is on by de
 ## 0.4.0
 
 New **Allow legacy TLS (older AMT firmware)** option for devices whose AMT firmware (for example 12.x) cannot connect over HTTPS with current Home Assistant, even with certificate verification off. It is off by default and independent of **Verify TLS certificate**. Enable it when adding the device, or under **Configure → TLS settings**. See the README for the trade-offs.
+
+## 0.4.1
+
+Power buttons no longer fail with **401 Unauthorized** when pressed while Home Assistant is in the middle of a status check. The AMT firmware was refusing both requests when they arrived at the same moment, even with the right password. Requests to the device now take turns, status checks are much faster, and a failed power action shows a short readable message. No settings need to change.

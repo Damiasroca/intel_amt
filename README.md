@@ -867,13 +867,14 @@ Notes:
 - HA must run on a **different machine** on the LAN — a host cannot reach its own AMT.
 - **Soft-off / soft-reset** require the Intel LMS agent in the OS. Use hard off/reset otherwise.
 - When KVM/IDER is active, some power transitions return "not ready" (ReturnValue 2). Guard automations with `binary_sensor.*_kvm_session_active` or the `ider_enabled` attribute.
-- Each poll issues one WSMAN GET (power) plus five enumerations (KVM, redirection, ethernet, provisioning, event log). Negligible at the default 2-min interval; still fine at the 30-second minimum on LAN.
+- Each poll issues one WSMAN GET (power) plus enumerations for KVM, redirection, ethernet, provisioning, the event log and wake alarms. Requests to a device are sent one at a time over a connection that stays open, so a poll takes a few seconds and a power button pressed meanwhile simply waits its turn. Negligible at the default 2-min interval; still fine at the 30-second minimum on LAN.
 - The `Last AMT event` sensor enumerates `AMT_EventLogEntry` and picks the newest by `CreationTimeStamp`. AMT caps the log at ~390 records, so pagination stays cheap.
 - Version 0.2.0 implements firmware wake alarms.
 - Version 0.2.3 fixes **Schedule wake alarm**. Home Assistant's datetime picker was submitting the date and clock as one invalid value (`2026-09-26T00:00:00 13:15:00`), so the form rejected the time before the alarm was sent to AMT. The options form and the `add_wake_alarm` service now accept that value. The wake time still has to be in the future.
 - Version 0.2.4 clears two Home Assistant warnings. The 24h uptime sensor reads Recorder history through the database executor, and the power switch now has a unique ID so it stays attached to the AMT device.
 - Version 0.3.0 adds a per-device **Verify TLS certificate** option for HTTPS (on by default, thanks to AVidal88). Older AMT firmware that cannot negotiate modern TLS is covered by version 0.4.0.
 - Version 0.4.0 adds an opt-in **Allow legacy TLS (older AMT firmware)** setting for devices, such as AMT 12.x, that only support TLS 1.2 with `AES128-GCM-SHA256` and no secure renegotiation. See *Older AMT firmware (legacy TLS)* above.
+- Version 0.4.1 fixes power buttons that failed with **401 Unauthorized** when pressed while Home Assistant was in the middle of a status poll. The AMT firmware refused both requests when they arrived at the same time, even with the right password. Requests now take turns, status polls are much faster, and a failed power action shows a readable message instead of an unexpected exception.
 
 
 ## License
@@ -882,7 +883,7 @@ Apache 2.0
 
 ## Tests
 
-The TLS regression tests use Python 3.14 and Home Assistant 2026.10.4:
+The regression tests use Python 3.14 and Home Assistant 2026.10.4:
 
 ```sh
 python3.14 -m venv venv
@@ -890,4 +891,4 @@ venv/bin/pip install -r requirements-test.txt
 venv/bin/python -m pytest
 ```
 
-AMT HTTP requests are mocked. The tests cover Home Assistant setup and options flows, per-device certificate verification, and applying options through a config entry reload; they do not require or control a physical AMT device.
+AMT HTTP requests are mocked. The tests cover Home Assistant setup and options flows, per-device certificate verification, applying options through a config entry reload, and requests to a device never overlapping; they do not require or control a physical AMT device.
